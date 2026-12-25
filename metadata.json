@@ -1,0 +1,8 @@
+{
+  "uuid": "sdr-capture@local",
+  "name": "SDR Screenshot Compensation",
+  "description": "Restore white in GNOME screenshots capped at RGB 212 on a single HDR display.",
+  "shell-version": ["50"],
+  "url": "https://github.com/Shizuku-in/gnome-hdr-screenshot",
+  "version": 1
+}
