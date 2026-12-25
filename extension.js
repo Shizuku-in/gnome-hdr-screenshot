@@ -1,77 +1,85 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-import GdkPixbuf from 'gi://GdkPixbuf';
-import Gio from 'gi://Gio';
-import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
+import Clutter from 'gi://Clutter';
+import Meta from 'gi://Meta';
 import Shell from 'gi://Shell';
+import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
-import {compensate} from './compensate.js';
+function captureTarget(context, sdr) {
+    // GJS requires explicit primaries for new_full() on Mutter 50.
+    const srgb = new Clutter.Primaries({
+        r_x: 0.64, r_y: 0.33, g_x: 0.30, g_y: 0.60,
+        b_x: 0.15, b_y: 0.06, w_x: 0.3127, w_y: 0.3290,
+    });
 
-const DISPLAY_CONFIG = 'org.gnome.Mutter.DisplayConfig';
-const BT2100 = 1;
-
-async function singleHDR() {
-    try {
-        const state = await Gio.DBus.session.call(DISPLAY_CONFIG,
-            '/org/gnome/Mutter/DisplayConfig', DISPLAY_CONFIG, 'GetCurrentState',
-            null, null, Gio.DBusCallFlags.NONE, 1000, null);
-        const [, monitors] = state.deepUnpack();
-        return monitors.length === 1 &&
-            monitors[0][2]['color-mode']?.unpack() === BT2100;
-    } catch {
-        return false;
-    }
+    // Keep SDR white at full scale. A mastering maximum above reference
+    // selects relative luminance mapping in Mutter 50's needs_tone_mapping().
+    const {min, max, ref} = sdr.get_luminance();
+    return Clutter.ColorStateParams.new_full(context, Clutter.Colorspace.SRGB,
+        Clutter.TransferFunction.GAMMA22, srgb, -1, min, max, ref, ref * 1.5);
 }
 
-async function encodePNG(image) {
-    const stream = Gio.MemoryOutputStream.new_resizable();
-    await new Promise((resolve, reject) => {
-        image.save_to_streamv_async(stream, 'png', [], [], null, (_, result) => {
-            try {
-                GdkPixbuf.Pixbuf.save_to_stream_finish(result);
-                resolve();
-            } catch (error) {
-                reject(error);
-            }
-        });
-    });
-    stream.close(null);
-    return stream.steal_as_bytes();
+function singleHDR() {
+    const views = global.stage.peek_stage_views();
+    if (views?.length !== 1)
+        return false;
+    const lum = views[0].output_color_state?.get_luminance?.();
+    // Mutter 50 uses the PQ signal range even on lower-peak panels.
+    // Comparing only mastering_max to ref would also match dimmed SDR.
+    return lum?.max >= 10000 && lum.mastering_max > lum.ref;
 }
 
 export default class extends Extension {
     enable() {
-        const original = Shell.Screenshot.composite_to_stream;
-        this._original = original;
-        this._wrapper = async function (...args) {
-            const stream = args.at(-1);
-            if (!(stream instanceof Gio.MemoryOutputStream) ||
-                stream.get_data_size() || !await singleHDR())
+        const context = global.stage.get_context();
+        this._sdr = Clutter.ColorStateParams.new(context,
+            Clutter.Colorspace.SRGB, Clutter.TransferFunction.GAMMA22);
+        this._target = captureTarget(context, this._sdr);
+        this._restore = [
+            this._wrap(Shell.Screenshot.prototype, 'screenshot_stage_to_content',
+                () => global.stage),
+            // Ignore clipped paints used by window animations.
+            this._wrap(Meta.WindowActor.prototype, 'paint_to_content',
+                (actor, clip) => clip == null ? actor : null),
+        ];
+    }
+
+    _wrap(proto, name, getActor) {
+        const original = proto[name];
+        let owner = this;
+        function wrapped(...args) {
+            const actor = getActor(this, ...args);
+            if (!owner || !actor || !singleHDR())
                 return original.apply(this, args);
 
-            // Keep Shell's PNG intact until the replacement is ready.
-            const temp = Gio.MemoryOutputStream.new_resizable();
-            args[args.length - 1] = temp;
-            const image = await original.apply(this, args);
-            temp.close(null);
-            let bytes = temp.steal_as_bytes();
-            let output = image;
+            const previous = actor.get_color_state();
+            if (!previous.equals(owner._sdr))
+                return original.apply(this, args);
+
+            // Both GNOME 50 entry points paint synchronously, even though
+            // Shell returns a Promise. Never await while the target is set.
+            actor.freeze_notify();
             try {
-                const fixed = compensate(image);
-                if (fixed !== image) {
-                    bytes = await encodePNG(fixed);
-                    output = fixed;
-                }
-            } catch (error) {
-                console.error(error);
+                actor.set_color_state(owner._target);
+                return original.apply(this, args);
+            } finally {
+                actor.set_color_state(previous);
+                actor.thaw_notify();
             }
-            stream.write_all(bytes.get_data(), null);
-            return output;
+        }
+        proto[name] = wrapped;
+        return () => {
+            // A later extension may still hold a reference to this wrapper.
+            owner = null;
+            if (proto[name] === wrapped)
+                proto[name] = original;
         };
-        Shell.Screenshot.composite_to_stream = this._wrapper;
     }
 
     disable() {
-        if (Shell.Screenshot.composite_to_stream === this._wrapper)
-            Shell.Screenshot.composite_to_stream = this._original;
+        for (const restore of this._restore)
+            restore();
+        this._restore = null;
+        this._target = null;
+        this._sdr = null;
     }
 }
